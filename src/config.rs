@@ -216,11 +216,12 @@ impl Config {
     }
 
     pub fn resolve_api_key(&self) -> Result<Option<String>> {
-        resolve_secret(
+        let raw = resolve_secret(
             &["PAWSOUL_API_KEY", "SLSKD_API_KEY"],
             self.server.api_key.as_deref(),
             self.server.api_key_file.as_deref(),
-        )
+        )?;
+        Ok(raw.and_then(|v| extract_api_key(&v)))
     }
 
     pub fn resolve_discord_webhook(&self) -> Result<Option<String>> {
@@ -269,4 +270,55 @@ fn resolve_secret(
         }
     }
     Ok(None)
+}
+
+/// Extracts the bare API key from either a plain key string or slskd's
+/// `SLSKD_API_KEY` syntax (`role=administrator;cidr=127.0.0.1/32,::1/128;<key>`).
+fn extract_api_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.contains(';') {
+        return Some(trimmed.to_string());
+    }
+    let key = trimmed
+        .split(';')
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty())
+        .find(|seg| {
+            !seg.split_once('=').is_some_and(|(k, v)| {
+                !v.is_empty()
+                    && matches!(
+                        k.trim().to_ascii_lowercase().as_str(),
+                        "role" | "cidr" | "name" | "key"
+                    )
+            })
+        })
+        .or_else(|| {
+            trimmed.split(';').map(str::trim).find_map(|seg| {
+                let (k, v) = seg.split_once('=')?;
+                (k.trim().eq_ignore_ascii_case("key") && !v.trim().is_empty()).then(|| v.trim())
+            })
+        });
+    key.map(ToString::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_api_key_handles_plain_and_slskd_format() {
+        assert_eq!(extract_api_key("mysecretkey123").as_deref(), Some("mysecretkey123"));
+        assert_eq!(
+            extract_api_key("role=administrator;cidr=127.0.0.1/32,::1/128;abc123def456").as_deref(),
+            Some("abc123def456")
+        );
+        assert_eq!(
+            extract_api_key("role=readonly;key=explicitkey").as_deref(),
+            Some("explicitkey")
+        );
+        assert_eq!(extract_api_key("   "), None);
+    }
 }
