@@ -1059,9 +1059,10 @@ impl SoulseekManager {
         let mut out: Vec<UserTransfersDto> = by_user
             .into_iter()
             .map(|(username, dirs)| {
-                let directories = dirs
+                let mut directories: Vec<DirectoryTransferDto> = dirs
                     .into_iter()
-                    .map(|(directory, files)| {
+                    .map(|(directory, mut files)| {
+                        files.sort_by(|a, b| a.filename.cmp(&b.filename));
                         let file_count = files.len();
                         DirectoryTransferDto {
                             directory,
@@ -1070,6 +1071,7 @@ impl SoulseekManager {
                         }
                     })
                     .collect();
+                directories.sort_by(|a, b| a.directory.cmp(&b.directory));
                 UserTransfersDto {
                     username,
                     directories,

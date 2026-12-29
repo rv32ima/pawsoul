@@ -3,7 +3,7 @@ use crate::db::{CachedAudioMeta, Database, ShareCacheUpsert};
 use crate::metrics::Metrics;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
 use soulseek_rs::shares::{SharedFile, Shares, probe_audio};
 use std::collections::{HashMap, HashSet};
@@ -244,7 +244,14 @@ impl ShareIndexer {
             notify::recommended_watcher(move |res: std::result::Result<Event, notify::Error>| {
                 match res {
                     Ok(ev) => {
-                        if !ev.paths.is_empty() {
+                        let is_mutation = matches!(
+                            ev.kind,
+                            EventKind::Create(_)
+                                | EventKind::Modify(_)
+                                | EventKind::Remove(_)
+                                | EventKind::Any
+                        );
+                        if is_mutation && !ev.paths.is_empty() {
                             metrics
                                 .share_inotify_events
                                 .fetch_add(ev.paths.len() as u64, Ordering::Relaxed);

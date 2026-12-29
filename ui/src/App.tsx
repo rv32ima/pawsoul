@@ -203,6 +203,14 @@ function baseOf(filename: string): string {
   return idx >= 0 ? filename.slice(idx + 1) : filename;
 }
 
+function transferSortRank(state: string): number {
+  const s = state.toLowerCase();
+  if (s.includes("inprogress")) return 0;
+  if (s.includes("queued")) return 1;
+  if (s.includes("succeeded")) return 2;
+  return 3;
+}
+
 function flattenTransfers(users: UserTransfers[]): FileTransfer[] {
   const out: FileTransfer[] = [];
   for (const u of users) {
@@ -210,6 +218,14 @@ function flattenTransfers(users: UserTransfers[]): FileTransfer[] {
       for (const f of d.files) out.push(f);
     }
   }
+  out.sort((a, b) => {
+    const ra = transferSortRank(a.state);
+    const rb = transferSortRank(b.state);
+    if (ra !== rb) return ra - rb;
+    const u = a.username.localeCompare(b.username);
+    if (u !== 0) return u;
+    return a.filename.localeCompare(b.filename);
+  });
   return out;
 }
 
