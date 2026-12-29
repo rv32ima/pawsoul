@@ -310,7 +310,10 @@ mod tests {
 
     #[test]
     fn extract_api_key_handles_plain_and_slskd_format() {
-        assert_eq!(extract_api_key("mysecretkey123").as_deref(), Some("mysecretkey123"));
+        assert_eq!(
+            extract_api_key("mysecretkey123").as_deref(),
+            Some("mysecretkey123")
+        );
         assert_eq!(
             extract_api_key("role=administrator;cidr=127.0.0.1/32,::1/128;abc123def456").as_deref(),
             Some("abc123def456")

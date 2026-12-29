@@ -34,11 +34,23 @@ pub fn router(state: AppState) -> Router {
         .route("/metrics", get(prometheus_metrics))
         // slskd v0 compatible REST API
         .route("/api/v0/application", get(v0_application))
-        .route("/api/v0/searches", get(v0_list_searches).post(v0_start_search))
-        .route("/api/v0/searches/{id}", get(v0_get_search).delete(v0_delete_search))
-        .route("/api/v0/searches/{id}/responses", get(v0_get_search_responses))
+        .route(
+            "/api/v0/searches",
+            get(v0_list_searches).post(v0_start_search),
+        )
+        .route(
+            "/api/v0/searches/{id}",
+            get(v0_get_search).delete(v0_delete_search),
+        )
+        .route(
+            "/api/v0/searches/{id}/responses",
+            get(v0_get_search_responses),
+        )
         .route("/api/v0/transfers/downloads", get(v0_list_downloads))
-        .route("/api/v0/transfers/downloads/{username}", post(v0_enqueue_downloads))
+        .route(
+            "/api/v0/transfers/downloads/{username}",
+            post(v0_enqueue_downloads),
+        )
         .route(
             "/api/v0/transfers/downloads/{username}/{id}",
             delete(v0_cancel_download),
@@ -262,9 +274,7 @@ async fn v0_cancel_upload(
     if let Err(r) = check_api_key(&st, &headers) {
         return r;
     }
-    let filename = id
-        .strip_prefix(&format!("up:{username}:"))
-        .unwrap_or(&id);
+    let filename = id.strip_prefix(&format!("up:{username}:")).unwrap_or(&id);
     if st.slsk.cancel_upload(&username, filename, q.remove) {
         StatusCode::NO_CONTENT.into_response()
     } else {
@@ -332,7 +342,10 @@ async fn pawsoul_search_shares(
     State(st): State<AppState>,
     Query(params): Query<ShareSearchQuery>,
 ) -> Json<crate::shares::ShareSearchPage> {
-    Json(st.shares.search_local(&params.q, params.page, params.per_page))
+    Json(
+        st.shares
+            .search_local(&params.q, params.page, params.per_page),
+    )
 }
 
 async fn pawsoul_start_search(
@@ -348,20 +361,14 @@ async fn pawsoul_start_search(
     }
 }
 
-async fn pawsoul_search_responses(
-    State(st): State<AppState>,
-    Path(id): Path<String>,
-) -> Response {
+async fn pawsoul_search_responses(State(st): State<AppState>, Path(id): Path<String>) -> Response {
     match st.slsk.get_search_responses(&id) {
         Some(resps) => Json(resps).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
-async fn pawsoul_delete_search(
-    State(st): State<AppState>,
-    Path(id): Path<String>,
-) -> StatusCode {
+async fn pawsoul_delete_search(State(st): State<AppState>, Path(id): Path<String>) -> StatusCode {
     if st.slsk.delete_search(&id) {
         StatusCode::NO_CONTENT
     } else {

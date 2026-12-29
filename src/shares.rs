@@ -222,21 +222,22 @@ impl ShareIndexer {
         let (tx, mut rx) = mpsc::unbounded_channel::<Vec<PathBuf>>();
         let metrics = self.metrics.clone();
 
-        let mut watcher: RecommendedWatcher = notify::recommended_watcher(
-            move |res: std::result::Result<Event, notify::Error>| match res {
-                Ok(ev) => {
-                    if !ev.paths.is_empty() {
-                        metrics
-                            .share_inotify_events
-                            .fetch_add(ev.paths.len() as u64, Ordering::Relaxed);
-                        let _ = tx.send(ev.paths);
+        let mut watcher: RecommendedWatcher =
+            notify::recommended_watcher(move |res: std::result::Result<Event, notify::Error>| {
+                match res {
+                    Ok(ev) => {
+                        if !ev.paths.is_empty() {
+                            metrics
+                                .share_inotify_events
+                                .fetch_add(ev.paths.len() as u64, Ordering::Relaxed);
+                            let _ = tx.send(ev.paths);
+                        }
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "filesystem watcher error");
                     }
                 }
-                Err(e) => {
-                    warn!(error = %e, "filesystem watcher error");
-                }
-            },
-        )?;
+            })?;
 
         let roots = self.state.read().unwrap().roots.clone();
         let mut watched_any = false;
@@ -424,8 +425,12 @@ impl ShareIndexer {
             st.last_sync = Some(Utc::now());
         }
 
-        self.metrics.shares_files.store(u64::from(files), Ordering::Relaxed);
-        self.metrics.shares_folders.store(u64::from(folders), Ordering::Relaxed);
+        self.metrics
+            .shares_files
+            .store(u64::from(files), Ordering::Relaxed);
+        self.metrics
+            .shares_folders
+            .store(u64::from(folders), Ordering::Relaxed);
         self.metrics.share_resyncs.fetch_add(1, Ordering::Relaxed);
 
         if let Some(sink) = self.sink.read().unwrap().as_ref() {
@@ -533,9 +538,10 @@ fn disambiguate_roots(dirs: &[PathBuf]) -> Vec<RootSpec> {
     let mut uses: HashMap<String, u32> = HashMap::new();
     let mut out = Vec::with_capacity(dirs.len());
     for dir in dirs {
-        let base = dir
-            .file_name()
-            .map_or_else(|| "shared".to_string(), |n| n.to_string_lossy().into_owned());
+        let base = dir.file_name().map_or_else(
+            || "shared".to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
         let count = uses.entry(base.clone()).or_insert(0);
         *count += 1;
         let virtual_name = if *count == 1 {

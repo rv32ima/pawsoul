@@ -65,16 +65,14 @@ impl Database {
 
     pub fn load_share_cache(&self) -> Result<HashMap<String, CachedAudioMeta>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT real_path, mtime_secs, size, attributes_json FROM share_cache",
-        )?;
+        let mut stmt =
+            conn.prepare("SELECT real_path, mtime_secs, size, attributes_json FROM share_cache")?;
         let rows = stmt.query_map([], |row| {
             let path: String = row.get(0)?;
             let mtime_secs: i64 = row.get(1)?;
             let size: i64 = row.get(2)?;
             let attrs_json: String = row.get(3)?;
-            let attributes: Vec<(u32, u32)> =
-                serde_json::from_str(&attrs_json).unwrap_or_default();
+            let attributes: Vec<(u32, u32)> = serde_json::from_str(&attrs_json).unwrap_or_default();
             Ok((
                 path,
                 CachedAudioMeta {
@@ -152,9 +150,9 @@ impl Database {
         let Ok(conn) = self.conn.lock() else {
             return Vec::new();
         };
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT id, ts, level, kind, message FROM events ORDER BY id DESC LIMIT ?1",
-        ) else {
+        let Ok(mut stmt) = conn
+            .prepare("SELECT id, ts, level, kind, message FROM events ORDER BY id DESC LIMIT ?1")
+        else {
             return Vec::new();
         };
         let Ok(rows) = stmt.query_map(params![limit as i64], |row| {

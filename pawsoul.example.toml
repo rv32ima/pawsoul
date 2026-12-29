@@ -1,0 +1,33 @@
+[server]
+listen = "127.0.0.1:5030"
+data_dir = "/var/lib/pawsoul"
+# Or set PAWSOUL_API_KEY / SLSKD_API_KEY in the environment.
+# api_key_file = "/run/secrets/pawsoul-api-key"
+
+[soulseek]
+host = "server.slsknet.org"
+port = 2416
+listen_port = 50300
+enable_listen = true
+upload_slots = 32
+accept_children = false
+# Or set PAWSOUL_USERNAME / PAWSOUL_PASSWORD (or SLSKD_SLSK_USERNAME / SLSKD_SLSK_PASSWORD).
+# username_file = "/run/secrets/soulseek-username"
+# password_file = "/run/secrets/soulseek-password"
+description = "headless pawsoul node"
+# picture_file = "/etc/pawsoul/picture.jpg"
+
+[directories]
+downloads = "/media/downloads/slskd/complete"
+incomplete = "/media/downloads/slskd/incomplete"
+
+[shares]
+directories = ["/media/music"]
+watch = true
+watch_debounce_ms = 2000
+
+[alerts]
+hostname = "my-box"
+cooldown_secs = 900
+empty_search_ban_threshold = 8
+# discord_webhook_url_file = "/run/secrets/discord-webhook"

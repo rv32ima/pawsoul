@@ -55,8 +55,7 @@ async fn main() -> Result<()> {
 
     // Initial scan before connecting so login advertises real share counts immediately.
     let indexer_init = share_indexer.clone();
-    tokio::task::spawn_blocking(move || indexer_init.full_scan())
-        .await??;
+    tokio::task::spawn_blocking(move || indexer_init.full_scan()).await??;
 
     if let Err(e) = share_indexer.clone().spawn_watcher() {
         warn!(error = %e, "failed to start real-time share watcher");

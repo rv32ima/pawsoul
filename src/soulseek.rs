@@ -303,7 +303,9 @@ impl SoulseekManager {
                     }
                 }
 
-                self.metrics.reconnect_attempts.fetch_add(1, Ordering::Relaxed);
+                self.metrics
+                    .reconnect_attempts
+                    .fetch_add(1, Ordering::Relaxed);
                 tokio::select! {
                     () = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
                     () = self.reconnect_wake.notified() => {
@@ -325,7 +327,10 @@ impl SoulseekManager {
         let settings = ClientSettings {
             username: self.username.clone(),
             password: self.password.clone(),
-            server_address: PeerAddress::new(self.cfg.soulseek.host.clone(), self.cfg.soulseek.port),
+            server_address: PeerAddress::new(
+                self.cfg.soulseek.host.clone(),
+                self.cfg.soulseek.port,
+            ),
             enable_listen: self.cfg.soulseek.enable_listen,
             listen_port: self.cfg.soulseek.listen_port,
             // We manage shares via ShareIndexer + set_shares() so we never rescan blindly on connect.
@@ -665,7 +670,9 @@ impl SoulseekManager {
             .start_search(&query)
             .map_err(|e| anyhow::anyhow!("failed to start search: {e}"))?;
 
-        self.metrics.searches_started.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .searches_started
+            .fetch_add(1, Ordering::Relaxed);
         let now = Utc::now();
         let entry = ActiveSearch {
             id: id.clone(),
