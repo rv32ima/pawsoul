@@ -28,6 +28,23 @@ pub struct ShareSummary {
     pub resyncs: u64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareSearchPage {
+    pub total: usize,
+    pub page: usize,
+    pub per_page: usize,
+    pub files: Vec<ShareFileDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareFileDto {
+    pub virtual_path: String,
+    pub size: u64,
+    pub attributes: Vec<(u32, u32)>,
+}
+
 #[derive(Clone)]
 struct RootSpec {
     path: PathBuf,
@@ -106,23 +123,33 @@ impl ShareIndexer {
         }
     }
 
-    pub fn search_local(&self, query: &str, limit: usize) -> Vec<serde_json::Value> {
+    pub fn search_local(&self, query: &str, page: usize, per_page: usize) -> ShareSearchPage {
+        let per_page = per_page.clamp(1, 200);
+        let page = page.max(1);
         let shares = self.current_shares();
-        let files: Vec<&SharedFile> = if query.trim().is_empty() {
-            shares.files().iter().take(limit).collect()
+        let all: Vec<&SharedFile> = if query.trim().is_empty() {
+            shares.files().iter().collect()
         } else {
-            shares.search(query).into_iter().take(limit).collect()
+            shares.search(query)
         };
-        files
+        let total = all.len();
+        let offset = (page - 1).saturating_mul(per_page);
+        let files = all
             .into_iter()
-            .map(|f| {
-                serde_json::json!({
-                    "virtualPath": f.virtual_path,
-                    "size": f.size,
-                    "attributes": f.attributes,
-                })
+            .skip(offset)
+            .take(per_page)
+            .map(|f| ShareFileDto {
+                virtual_path: f.virtual_path.clone(),
+                size: f.size,
+                attributes: f.attributes.clone(),
             })
-            .collect()
+            .collect();
+        ShareSearchPage {
+            total,
+            page,
+            per_page,
+            files,
+        }
     }
 
     /// Perform a full walk of all configured share roots, using the SQLite

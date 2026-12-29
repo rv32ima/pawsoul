@@ -101,6 +101,13 @@ interface LocalShareFile {
   size: number;
 }
 
+interface ShareSearchPage {
+  total: number;
+  page: number;
+  perPage: number;
+  files: LocalShareFile[];
+}
+
 type Tab = "overview" | "downloads" | "uploads" | "shares" | "searches";
 type SortBy = "speed" | "files" | "queue";
 
@@ -195,7 +202,20 @@ export function App() {
   const [wsOk, setWsOk] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [shareQuery, setShareQuery] = useState("");
-  const [shareResults, setShareResults] = useState<LocalShareFile[]>([]);
+  const [sharePage, setSharePage] = useState(1);
+  const [sharePerPage, setSharePerPage] = useState(50);
+  const [shareData, setShareData] = useState<ShareSearchPage>({
+    total: 0,
+    page: 1,
+    perPage: 50,
+    files: [],
+  });
+
+  // Per-tab pagination
+  const [eventsPage, setEventsPage] = useState(1);
+  const [searchPage, setSearchPage] = useState(1);
+  const [dlPage, setDlPage] = useState(1);
+  const [ulPage, setUlPage] = useState(1);
 
   // Search workbench state
   const [searchInput, setSearchInput] = useState("");
@@ -258,13 +278,19 @@ export function App() {
   useEffect(() => {
     if (tab !== "shares") return;
     const t = setTimeout(() => {
-      fetch(`/api/pawsoul/shares/search?q=${encodeURIComponent(shareQuery)}&limit=100`)
+      fetch(
+        `/api/pawsoul/shares/search?q=${encodeURIComponent(shareQuery)}&page=${sharePage}&per_page=${sharePerPage}`,
+      )
         .then((r) => r.json())
-        .then((rows) => setShareResults(rows))
+        .then((res: ShareSearchPage) => setShareData(res))
         .catch(() => {});
     }, 150);
     return () => clearTimeout(t);
-  }, [tab, shareQuery, data?.shares.resyncs]);
+  }, [tab, shareQuery, sharePage, sharePerPage, data?.shares.resyncs]);
+
+  useEffect(() => {
+    setSearchPage(1);
+  }, [selectedSearchId, respFilter, flacOnly, freeSlotsOnly, sortBy]);
 
   useEffect(() => {
     if (tab !== "searches" || !selectedSearchId) {
@@ -550,7 +576,7 @@ export function App() {
                 </tr>
               </thead>
               <tbody>
-                {data.events.map((ev) => (
+                {paginate(data.events, eventsPage, 20).map((ev) => (
                   <tr key={ev.id}>
                     <td class="num">{ev.ts.slice(11, 19)}</td>
                     <td>
@@ -565,6 +591,12 @@ export function App() {
               </tbody>
             </table>
           </div>
+          <Pager
+            page={eventsPage}
+            total={data.events.length}
+            perPage={20}
+            onChange={setEventsPage}
+          />
         </>
       )}
 
@@ -660,76 +692,84 @@ export function App() {
             ) : groupedFolders.length === 0 ? (
               <div class="empty">no matching folders</div>
             ) : (
-              <div class="folder-list">
-                {groupedFolders.slice(0, 100).map((g) => {
-                  const open = !!expandedFolders[g.key];
-                  return (
-                    <div key={g.key}>
-                      <div
-                        class={`folder-row ${open ? "open" : ""}`}
-                        onClick={() => toggleFolder(g.key)}
-                      >
-                        <span class="chev">{open ? "▾" : "▸"}</span>
-                        <span class="peer-name" title={g.username}>
-                          {g.username}
-                        </span>
-                        <span class="folder-path" title={g.directory}>
-                          {g.directory || "(root)"}
-                        </span>
-                        <span class={`tag ${g.format.startsWith("FLAC") ? "accent" : ""}`}>
-                          {g.format}
-                        </span>
-                        <span class="num">
-                          {g.files.length} · {fmtBytes(g.totalBytes)}
-                        </span>
-                        <span class="num">{fmtSpeed(g.uploadSpeed)}</span>
-                        <span class={`tag ${g.hasFreeSlot ? "ok" : "warn"}`}>
-                          {g.hasFreeSlot ? "free" : `q:${g.queueLength}`}
-                        </span>
-                        <button
-                          class="btn sm primary"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            enqueueDownload(
-                              g.username,
-                              g.files.map((f) => ({ filename: f.filename, size: f.size })),
-                            );
-                          }}
+              <>
+                <div class="folder-list">
+                  {paginate(groupedFolders, searchPage, 25).map((g) => {
+                    const open = !!expandedFolders[g.key];
+                    return (
+                      <div key={g.key}>
+                        <div
+                          class={`folder-row ${open ? "open" : ""}`}
+                          onClick={() => toggleFolder(g.key)}
                         >
-                          download
-                        </button>
-                      </div>
-                      {open && (
-                        <div class="folder-tracks">
-                          <table>
-                            <tbody>
-                              {g.files.map((f) => (
-                                <tr key={f.filename}>
-                                  <td class="path">{baseOf(f.filename)}</td>
-                                  <td class="num">{fmtSpecs(f)}</td>
-                                  <td class="num">{fmtBytes(f.size)}</td>
-                                  <td style={{ textAlign: "right", width: 70 }}>
-                                    <button
-                                      class="btn sm"
-                                      onClick={() =>
-                                        enqueueDownload(g.username, [
-                                          { filename: f.filename, size: f.size },
-                                        ])
-                                      }
-                                    >
-                                      dl
-                                    </button>
-                                  </td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
+                          <span class="chev">{open ? "▾" : "▸"}</span>
+                          <span class="peer-name" title={g.username}>
+                            {g.username}
+                          </span>
+                          <span class="folder-path" title={g.directory}>
+                            {g.directory || "(root)"}
+                          </span>
+                          <span class={`tag ${g.format.startsWith("FLAC") ? "accent" : ""}`}>
+                            {g.format}
+                          </span>
+                          <span class="num">
+                            {g.files.length} · {fmtBytes(g.totalBytes)}
+                          </span>
+                          <span class="num">{fmtSpeed(g.uploadSpeed)}</span>
+                          <span class={`tag ${g.hasFreeSlot ? "ok" : "warn"}`}>
+                            {g.hasFreeSlot ? "free" : `q:${g.queueLength}`}
+                          </span>
+                          <button
+                            class="btn sm primary"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              enqueueDownload(
+                                g.username,
+                                g.files.map((f) => ({ filename: f.filename, size: f.size })),
+                              );
+                            }}
+                          >
+                            download
+                          </button>
                         </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
+                        {open && (
+                          <div class="folder-tracks">
+                            <table>
+                              <tbody>
+                                {g.files.map((f) => (
+                                  <tr key={f.filename}>
+                                    <td class="path">{baseOf(f.filename)}</td>
+                                    <td class="num">{fmtSpecs(f)}</td>
+                                    <td class="num">{fmtBytes(f.size)}</td>
+                                    <td style={{ textAlign: "right", width: 70 }}>
+                                      <button
+                                        class="btn sm"
+                                        onClick={() =>
+                                          enqueueDownload(g.username, [
+                                            { filename: f.filename, size: f.size },
+                                          ])
+                                        }
+                                      >
+                                        dl
+                                      </button>
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+                <Pager
+                  page={searchPage}
+                  total={groupedFolders.length}
+                  perPage={25}
+                  onChange={setSearchPage}
+                />
+              </>
             )}
           </section>
         </div>
@@ -738,6 +778,9 @@ export function App() {
       {tab === "downloads" && (
         <TransferTable
           rows={dls}
+          page={dlPage}
+          perPage={25}
+          onPageChange={setDlPage}
           emptyText="no downloads tracked yet"
           onRemove={(u, id) => cancelTransfer("downloads", u, id)}
         />
@@ -746,6 +789,9 @@ export function App() {
       {tab === "uploads" && (
         <TransferTable
           rows={ups}
+          page={ulPage}
+          perPage={25}
+          onPageChange={setUlPage}
           emptyText="no uploads active or queued"
           onRemove={(u, id) => cancelTransfer("uploads", u, id)}
         />
@@ -758,8 +804,23 @@ export function App() {
               class="input"
               placeholder="filter shared files..."
               value={shareQuery}
-              onInput={(e) => setShareQuery((e.target as HTMLInputElement).value)}
+              onInput={(e) => {
+                setShareQuery((e.target as HTMLInputElement).value);
+                setSharePage(1);
+              }}
             />
+            <select
+              class="select"
+              value={sharePerPage}
+              onChange={(e) => {
+                setSharePerPage(Number((e.target as HTMLSelectElement).value));
+                setSharePage(1);
+              }}
+            >
+              <option value={25}>25 / page</option>
+              <option value={50}>50 / page</option>
+              <option value={100}>100 / page</option>
+            </select>
             <button
               class="btn primary"
               onClick={() => triggerAction("/api/pawsoul/rescan", "full share rescan started")}
@@ -767,27 +828,35 @@ export function App() {
               rescan now
             </button>
           </div>
-          {shareResults.length === 0 ? (
+          {shareData.files.length === 0 ? (
             <div class="empty">no matching shared files</div>
           ) : (
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Virtual Path</th>
-                    <th>Size</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {shareResults.map((f) => (
-                    <tr key={f.virtualPath}>
-                      <td class="path">{f.virtualPath}</td>
-                      <td class="num">{fmtBytes(f.size)}</td>
+            <>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Virtual Path</th>
+                      <th>Size</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody>
+                    {shareData.files.map((f) => (
+                      <tr key={f.virtualPath}>
+                        <td class="path">{f.virtualPath}</td>
+                        <td class="num">{fmtBytes(f.size)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <Pager
+                page={sharePage}
+                total={shareData.total}
+                perPage={sharePerPage}
+                onChange={setSharePage}
+              />
+            </>
           )}
         </>
       )}
@@ -795,16 +864,72 @@ export function App() {
   );
 }
 
+function paginate<T>(items: T[], page: number, perPage: number): T[] {
+  const maxPage = Math.max(1, Math.ceil(items.length / perPage));
+  const clamped = Math.min(Math.max(1, page), maxPage);
+  const start = (clamped - 1) * perPage;
+  return items.slice(start, start + perPage);
+}
+
+function Pager({
+  page,
+  total,
+  perPage,
+  onChange,
+}: {
+  page: number;
+  total: number;
+  perPage: number;
+  onChange: (next: number) => void;
+}) {
+  if (total === 0) return null;
+  const totalPages = Math.max(1, Math.ceil(total / perPage));
+  const cur = Math.min(Math.max(1, page), totalPages);
+  const start = (cur - 1) * perPage + 1;
+  const end = Math.min(total, cur * perPage);
+  return (
+    <div class="pager">
+      <span>
+        showing {start.toLocaleString()}–{end.toLocaleString()} of {total.toLocaleString()}
+      </span>
+      <div class="pager-controls">
+        <button class="btn sm" disabled={cur <= 1} onClick={() => onChange(1)}>
+          first
+        </button>
+        <button class="btn sm" disabled={cur <= 1} onClick={() => onChange(cur - 1)}>
+          prev
+        </button>
+        <span>
+          page {cur} / {totalPages}
+        </span>
+        <button class="btn sm" disabled={cur >= totalPages} onClick={() => onChange(cur + 1)}>
+          next
+        </button>
+        <button class="btn sm" disabled={cur >= totalPages} onClick={() => onChange(totalPages)}>
+          last
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function TransferTable({
   rows,
+  page,
+  perPage,
+  onPageChange,
   emptyText,
   onRemove,
 }: {
   rows: FileTransfer[];
+  page: number;
+  perPage: number;
+  onPageChange: (next: number) => void;
   emptyText: string;
   onRemove: (username: string, id: string) => void;
 }) {
   if (rows.length === 0) return <div class="empty">{emptyText}</div>;
+  const visible = paginate(rows, page, perPage);
   return (
     <>
       <div class="table-wrap transfer-table-desktop">
@@ -820,7 +945,7 @@ function TransferTable({
             </tr>
           </thead>
           <tbody>
-            {rows.map((r) => {
+            {visible.map((r) => {
               const st = humanTransferState(r.state, r.queuePosition);
               return (
                 <tr key={`${r.username}:${r.filename}:${r.id}`}>
@@ -851,7 +976,7 @@ function TransferTable({
         </table>
       </div>
       <div class="transfer-cards">
-        {rows.map((r) => {
+        {visible.map((r) => {
           const st = humanTransferState(r.state, r.queuePosition);
           return (
             <div class="transfer-card" key={`${r.username}:${r.filename}:${r.id}`}>
@@ -880,6 +1005,7 @@ function TransferTable({
           );
         })}
       </div>
+      <Pager page={page} total={rows.length} perPage={perPage} onChange={onPageChange} />
     </>
   );
 }

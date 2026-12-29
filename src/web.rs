@@ -301,7 +301,7 @@ fn build_status_snapshot(st: &AppState) -> serde_json::Value {
         "downloads": st.slsk.list_downloads(),
         "uploads": st.slsk.list_uploads(),
         "searches": st.slsk.list_searches(),
-        "events": st.db.recent_events(80),
+        "events": st.db.recent_events(250),
         "discordConfigured": st.notifier.is_configured(),
     })
 }
@@ -314,19 +314,25 @@ async fn pawsoul_status(State(st): State<AppState>) -> Json<serde_json::Value> {
 struct ShareSearchQuery {
     #[serde(default)]
     q: String,
-    #[serde(default = "default_share_limit")]
-    limit: usize,
+    #[serde(default = "default_page")]
+    page: usize,
+    #[serde(default = "default_per_page")]
+    per_page: usize,
 }
 
-fn default_share_limit() -> usize {
-    100
+fn default_page() -> usize {
+    1
+}
+
+fn default_per_page() -> usize {
+    50
 }
 
 async fn pawsoul_search_shares(
     State(st): State<AppState>,
     Query(params): Query<ShareSearchQuery>,
-) -> Json<Vec<serde_json::Value>> {
-    Json(st.shares.search_local(&params.q, params.limit.min(500)))
+) -> Json<crate::shares::ShareSearchPage> {
+    Json(st.shares.search_local(&params.q, params.page, params.per_page))
 }
 
 async fn pawsoul_start_search(
