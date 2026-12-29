@@ -31,3 +31,6 @@ hostname = "my-box"
 cooldown_secs = 900
 empty_search_ban_threshold = 8
 # discord_webhook_url_file = "/run/secrets/discord-webhook"
+
+[chat]
+enabled = false

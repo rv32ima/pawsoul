@@ -85,6 +85,23 @@ pub fn router(state: AppState) -> Router {
         .route("/api/pawsoul/rescan", post(pawsoul_rescan))
         .route("/api/pawsoul/reconnect", post(pawsoul_reconnect))
         .route("/api/pawsoul/test-webhook", post(pawsoul_test_webhook))
+        .route("/api/pawsoul/chat", get(pawsoul_chat_overview))
+        .route("/api/pawsoul/chat/messages", get(pawsoul_chat_messages))
+        .route("/api/pawsoul/chat/dm", post(pawsoul_chat_send_dm))
+        .route(
+            "/api/pawsoul/chat/rooms/refresh",
+            post(pawsoul_chat_refresh_rooms),
+        )
+        .route("/api/pawsoul/chat/rooms/join", post(pawsoul_chat_join_room))
+        .route(
+            "/api/pawsoul/chat/rooms/leave",
+            post(pawsoul_chat_leave_room),
+        )
+        .route("/api/pawsoul/chat/rooms/say", post(pawsoul_chat_say_room))
+        .route(
+            "/api/pawsoul/chat/rooms/{room}/members",
+            get(pawsoul_chat_room_members),
+        )
         .route("/api/ws", get(ws_handler))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -313,6 +330,7 @@ fn build_status_snapshot(st: &AppState) -> serde_json::Value {
         "searches": st.slsk.list_searches(),
         "events": st.db.recent_events(250),
         "discordConfigured": st.notifier.is_configured(),
+        "chatEnabled": st.slsk.chat_enabled(),
     })
 }
 
@@ -430,6 +448,123 @@ async fn pawsoul_test_webhook(State(st): State<AppState>) -> Response {
         Ok(()) => (StatusCode::OK, "ok").into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
+}
+
+fn require_chat_enabled(st: &AppState) -> Result<(), Response> {
+    if st.slsk.chat_enabled() {
+        Ok(())
+    } else {
+        Err((StatusCode::FORBIDDEN, "chat is disabled in config").into_response())
+    }
+}
+
+async fn pawsoul_chat_overview(State(st): State<AppState>) -> Response {
+    if let Err(r) = require_chat_enabled(&st) {
+        return r;
+    }
+    Json(st.slsk.chat_overview()).into_response()
+}
+
+#[derive(Deserialize)]
+struct ChatMessagesQuery {
+    kind: String,
+    channel: String,
+    #[serde(default = "default_chat_limit")]
+    limit: usize,
+}
+
+fn default_chat_limit() -> usize {
+    200
+}
+
+async fn pawsoul_chat_messages(
+    State(st): State<AppState>,
+    Query(q): Query<ChatMessagesQuery>,
+) -> Response {
+    if let Err(r) = require_chat_enabled(&st) {
+        return r;
+    }
+    Json(st.slsk.chat_messages(&q.kind, &q.channel, q.limit)).into_response()
+}
+
+#[derive(Deserialize)]
+struct SendDmReq {
+    username: String,
+    message: String,
+}
+
+async fn pawsoul_chat_send_dm(State(st): State<AppState>, Json(req): Json<SendDmReq>) -> Response {
+    if let Err(r) = require_chat_enabled(&st) {
+        return r;
+    }
+    match st.slsk.send_dm(req.username.trim(), &req.message) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
+    }
+}
+
+async fn pawsoul_chat_refresh_rooms(State(st): State<AppState>) -> Response {
+    if let Err(r) = require_chat_enabled(&st) {
+        return r;
+    }
+    match st.slsk.refresh_room_list() {
+        Ok(()) => StatusCode::ACCEPTED.into_response(),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct RoomReq {
+    room: String,
+}
+
+async fn pawsoul_chat_join_room(State(st): State<AppState>, Json(req): Json<RoomReq>) -> Response {
+    if let Err(r) = require_chat_enabled(&st) {
+        return r;
+    }
+    match st.slsk.join_room(req.room.trim()) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
+    }
+}
+
+async fn pawsoul_chat_leave_room(State(st): State<AppState>, Json(req): Json<RoomReq>) -> Response {
+    if let Err(r) = require_chat_enabled(&st) {
+        return r;
+    }
+    match st.slsk.leave_room(req.room.trim()) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SayRoomReq {
+    room: String,
+    message: String,
+}
+
+async fn pawsoul_chat_say_room(
+    State(st): State<AppState>,
+    Json(req): Json<SayRoomReq>,
+) -> Response {
+    if let Err(r) = require_chat_enabled(&st) {
+        return r;
+    }
+    match st.slsk.say_in_room(req.room.trim(), &req.message) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
+    }
+}
+
+async fn pawsoul_chat_room_members(
+    State(st): State<AppState>,
+    Path(room): Path<String>,
+) -> Response {
+    if let Err(r) = require_chat_enabled(&st) {
+        return r;
+    }
+    Json(st.slsk.room_members(&room)).into_response()
 }
 
 async fn ws_handler(ws: WebSocketUpgrade, State(st): State<AppState>) -> Response {

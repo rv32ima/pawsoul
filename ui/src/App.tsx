@@ -94,6 +94,36 @@ interface StatusPayload {
   searches: SearchState[];
   events: EventRow[];
   discordConfigured: boolean;
+  chatEnabled?: boolean;
+}
+
+interface ChatChannelSummary {
+  kind: string;
+  channel: string;
+  lastTs: string;
+  lastBody: string;
+}
+
+interface RoomDirectoryEntry {
+  name: string;
+  userCount: number;
+}
+
+interface ChatOverview {
+  enabled: boolean;
+  dmChannels: ChatChannelSummary[];
+  joinedRooms: string[];
+  roomDirectory: RoomDirectoryEntry[];
+}
+
+interface ChatMessage {
+  id: number;
+  kind: string;
+  channel: string;
+  sender: string;
+  body: string;
+  ts: string;
+  direction: string;
 }
 
 interface LocalShareFile {
@@ -108,7 +138,7 @@ interface ShareSearchPage {
   files: LocalShareFile[];
 }
 
-type Tab = "overview" | "downloads" | "uploads" | "shares" | "searches";
+type Tab = "overview" | "searches" | "downloads" | "uploads" | "shares" | "chat";
 type SortBy = "speed" | "files" | "queue";
 
 function fmtBytes(n: number): string {
@@ -478,7 +508,11 @@ export function App() {
       </header>
 
       <nav class="tabs">
-        {(["overview", "searches", "downloads", "uploads", "shares"] as Tab[]).map((t) => (
+        {(
+          (data.chatEnabled
+            ? ["overview", "searches", "downloads", "uploads", "shares", "chat"]
+            : ["overview", "searches", "downloads", "uploads", "shares"]) as Tab[]
+        ).map((t) => (
           <button
             key={t}
             class={`tab ${tab === t ? "active" : ""}`}
@@ -860,6 +894,308 @@ export function App() {
           )}
         </>
       )}
+
+      {tab === "chat" && data.chatEnabled && <ChatView flash={flash} />}
+    </div>
+  );
+}
+
+function ChatView({ flash }: { flash: (msg: string) => void }) {
+  const [overview, setOverview] = useState<ChatOverview>({
+    enabled: true,
+    dmChannels: [],
+    joinedRooms: [],
+    roomDirectory: [],
+  });
+  const [active, setActive] = useState<{ kind: "dm" | "room"; channel: string } | null>(null);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [members, setMembers] = useState<string[]>([]);
+  const [showMembers, setShowMembers] = useState(true);
+  const [showBrowse, setShowBrowse] = useState(false);
+  const [roomFilter, setRoomFilter] = useState("");
+  const [newDmUser, setNewDmUser] = useState("");
+  const [draft, setDraft] = useState("");
+
+  const loadOverview = () => {
+    fetch("/api/pawsoul/chat")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: ChatOverview | null) => {
+        if (!d) return;
+        setOverview(d);
+        setActive((cur) => {
+          if (cur) return cur;
+          if (d.dmChannels.length > 0) return { kind: "dm", channel: d.dmChannels[0].channel };
+          if (d.joinedRooms.length > 0) return { kind: "room", channel: d.joinedRooms[0] };
+          return null;
+        });
+      })
+      .catch(() => {});
+  };
+
+  const loadMessages = (target: { kind: "dm" | "room"; channel: string } | null) => {
+    if (!target) {
+      setMessages([]);
+      setMembers([]);
+      return;
+    }
+    fetch(
+      `/api/pawsoul/chat/messages?kind=${target.kind}&channel=${encodeURIComponent(target.channel)}&limit=200`,
+    )
+      .then((r) => (r.ok ? r.json() : []))
+      .then((rows) => setMessages(rows))
+      .catch(() => {});
+
+    if (target.kind === "room") {
+      fetch(`/api/pawsoul/chat/rooms/${encodeURIComponent(target.channel)}/members`)
+        .then((r) => (r.ok ? r.json() : []))
+        .then((m) => setMembers(m))
+        .catch(() => {});
+    } else {
+      setMembers([]);
+    }
+  };
+
+  useEffect(() => {
+    loadOverview();
+    const timer = setInterval(loadOverview, 3000);
+    return () => clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    loadMessages(active);
+    if (!active) return;
+    const timer = setInterval(() => loadMessages(active), 2000);
+    return () => clearInterval(timer);
+  }, [active?.kind, active?.channel]);
+
+  const openNewDm = (e: Event) => {
+    e.preventDefault();
+    const u = newDmUser.trim();
+    if (!u) return;
+    setActive({ kind: "dm", channel: u });
+    setNewDmUser("");
+  };
+
+  const sendMessage = async (e: Event) => {
+    e.preventDefault();
+    if (!active) return;
+    const body = draft.trim();
+    if (!body) return;
+    const url =
+      active.kind === "dm" ? "/api/pawsoul/chat/dm" : "/api/pawsoul/chat/rooms/say";
+    const payload =
+      active.kind === "dm"
+        ? { username: active.channel, message: body }
+        : { room: active.channel, message: body };
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (res.ok) {
+      setDraft("");
+      loadMessages(active);
+      loadOverview();
+    } else {
+      flash(`send failed: ${await res.text()}`);
+    }
+  };
+
+  const joinRoom = async (room: string) => {
+    const res = await fetch("/api/pawsoul/chat/rooms/join", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ room }),
+    });
+    if (res.ok) {
+      setActive({ kind: "room", channel: room });
+      setShowBrowse(false);
+      flash(`joined #${room}`);
+      loadOverview();
+    } else {
+      flash(`join failed: ${await res.text()}`);
+    }
+  };
+
+  const leaveRoom = async (room: string) => {
+    const res = await fetch("/api/pawsoul/chat/rooms/leave", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ room }),
+    });
+    if (res.ok) {
+      if (active?.kind === "room" && active.channel === room) setActive(null);
+      flash(`left #${room}`);
+      loadOverview();
+    }
+  };
+
+  const refreshRooms = async () => {
+    await fetch("/api/pawsoul/chat/rooms/refresh", { method: "POST" });
+    setShowBrowse((v) => !v);
+    loadOverview();
+  };
+
+  const filteredRooms = overview.roomDirectory.filter((r) =>
+    r.name.toLowerCase().includes(roomFilter.trim().toLowerCase()),
+  );
+
+  return (
+    <div class="workbench">
+      <aside class="rail">
+        <div class="rail-section">
+          <span>direct messages</span>
+        </div>
+        <form class="rail-form" onSubmit={openNewDm}>
+          <input
+            class="input"
+            placeholder="message username..."
+            value={newDmUser}
+            onInput={(e) => setNewDmUser((e.target as HTMLInputElement).value)}
+          />
+          <button class="btn" type="submit">
+            open
+          </button>
+        </form>
+        <div class="rail-list" style={{ maxHeight: "220px" }}>
+          {overview.dmChannels.length === 0 ? (
+            <div style={{ padding: "12px", color: "var(--muted)", fontSize: "12px" }}>
+              no direct messages yet
+            </div>
+          ) : (
+            overview.dmChannels.map((c) => (
+              <div
+                key={`dm:${c.channel}`}
+                class={`rail-item ${active?.kind === "dm" && active.channel === c.channel ? "selected" : ""}`}
+                onClick={() => setActive({ kind: "dm", channel: c.channel })}
+              >
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div class="rail-query">{c.channel}</div>
+                  <div class="rail-meta">
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {c.lastBody}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+
+        <div class="rail-section" style={{ borderTop: "1px solid var(--border)" }}>
+          <span>rooms ({overview.joinedRooms.length})</span>
+          <button class="btn sm" onClick={refreshRooms}>
+            {showBrowse ? "close" : "browse"}
+          </button>
+        </div>
+
+        <div class="rail-list" style={{ maxHeight: "200px" }}>
+          {overview.joinedRooms.length === 0 ? (
+            <div style={{ padding: "12px", color: "var(--muted)", fontSize: "12px" }}>
+              not in any rooms
+            </div>
+          ) : (
+            overview.joinedRooms.map((room) => (
+              <div
+                key={`room:${room}`}
+                class={`rail-item ${active?.kind === "room" && active.channel === room ? "selected" : ""}`}
+                onClick={() => setActive({ kind: "room", channel: room })}
+              >
+                <div class="rail-query">#{room}</div>
+                <button
+                  class="rail-close"
+                  title="leave room"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    leaveRoom(room);
+                  }}
+                >
+                  ×
+                </button>
+              </div>
+            ))
+          )}
+        </div>
+
+        {showBrowse && (
+          <div class="room-dir">
+            <div class="rail-form">
+              <input
+                class="input"
+                placeholder="filter public rooms..."
+                value={roomFilter}
+                onInput={(e) => setRoomFilter((e.target as HTMLInputElement).value)}
+              />
+            </div>
+            {filteredRooms.slice(0, 60).map((r) => (
+              <div class="rail-item" key={r.name} onClick={() => joinRoom(r.name)}>
+                <div class="rail-query">#{r.name}</div>
+                <span class="num">{r.userCount}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </aside>
+
+      <section class="chat-pane">
+        {!active ? (
+          <div class="empty" style={{ margin: "auto", border: "none" }}>
+            select a DM or join a room on the left to chat
+          </div>
+        ) : (
+          <>
+            <div class="chat-head">
+              <div class="chat-head-title">
+                {active.kind === "room" ? `#${active.channel}` : active.channel}
+              </div>
+              {active.kind === "room" && (
+                <button class="btn sm" onClick={() => setShowMembers((v) => !v)}>
+                  {members.length} members
+                </button>
+              )}
+            </div>
+            <div class="chat-body">
+              <div class="chat-log">
+                {messages.length === 0 ? (
+                  <div style={{ color: "var(--muted)", fontSize: "12px" }}>
+                    no messages yet — say hi!
+                  </div>
+                ) : (
+                  messages.map((m) => (
+                    <div class="chat-line" key={m.id}>
+                      <span class="chat-ts">{m.ts.slice(11, 19)}</span>
+                      <span class={`chat-sender ${m.direction === "out" ? "me" : ""}`}>
+                        {m.sender}
+                      </span>
+                      <span>{m.body}</span>
+                    </div>
+                  ))
+                )}
+              </div>
+              {active.kind === "room" && showMembers && members.length > 0 && (
+                <div class="chat-members">
+                  {members.map((u) => (
+                    <div class="chat-member" key={u} title={u}>
+                      {u}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+            <form class="chat-compose" onSubmit={sendMessage}>
+              <input
+                class="input"
+                placeholder={`message ${active.kind === "room" ? `#${active.channel}` : active.channel}...`}
+                value={draft}
+                onInput={(e) => setDraft((e.target as HTMLInputElement).value)}
+              />
+              <button class="btn primary" type="submit">
+                send
+              </button>
+            </form>
+          </>
+        )}
+      </section>
     </div>
   );
 }

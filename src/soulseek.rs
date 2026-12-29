@@ -1,5 +1,5 @@
 use crate::config::Config;
-use crate::db::Database;
+use crate::db::{ChatChannelSummary, ChatMessageRow, Database};
 use crate::metrics::Metrics;
 use crate::notify::{AlertSeverity, DiscordNotifier};
 use crate::shares::ShareIndexer;
@@ -7,8 +7,8 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use soulseek_rs::{
-    Client, ClientSettings, ClientVersion, DownloadStatus, PeerAddress, SessionLoss, SoulseekRs,
-    UploadStatus,
+    Client, ClientSettings, ClientVersion, DownloadStatus, PeerAddress, RoomEvent, SessionLoss,
+    SoulseekRs, UploadStatus,
 };
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -183,6 +183,22 @@ struct ConnMeta {
     last_disconnect_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomDirectoryDto {
+    pub name: String,
+    pub user_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatOverviewDto {
+    pub enabled: bool,
+    pub dm_channels: Vec<ChatChannelSummary>,
+    pub joined_rooms: Vec<String>,
+    pub room_directory: Vec<RoomDirectoryDto>,
+}
+
 pub struct SoulseekManager {
     cfg: Config,
     username: String,
@@ -197,6 +213,8 @@ pub struct SoulseekManager {
     searches: Arc<Mutex<HashMap<String, ActiveSearch>>>,
     downloads: Arc<Mutex<HashMap<(String, String), TrackedDownload>>>,
     upload_bytes_seen: Arc<Mutex<HashMap<(String, String), u64>>>,
+    joined_rooms: Arc<Mutex<Vec<String>>>,
+    room_directory: Arc<Mutex<Vec<RoomDirectoryDto>>>,
     reconnect_wake: Arc<Notify>,
 }
 
@@ -237,6 +255,8 @@ impl SoulseekManager {
             searches: Arc::new(Mutex::new(HashMap::new())),
             downloads: Arc::new(Mutex::new(HashMap::new())),
             upload_bytes_seen: Arc::new(Mutex::new(HashMap::new())),
+            joined_rooms: Arc::new(Mutex::new(Vec::new())),
+            room_directory: Arc::new(Mutex::new(Vec::new())),
             reconnect_wake: Arc::new(Notify::new()),
         });
 
@@ -603,6 +623,55 @@ impl SoulseekManager {
         self.metrics
             .uploads_queued
             .store(queued_ups, Ordering::Relaxed);
+
+        // 4. Drain private messages and room events (only persisted when chat is enabled).
+        let pms = client.take_private_messages();
+        let room_events = client.take_room_events();
+        if self.cfg.chat.enabled {
+            for pm in pms {
+                self.db
+                    .insert_chat_message("dm", pm.username(), pm.username(), pm.message(), "in");
+            }
+            for ev in room_events {
+                match ev {
+                    RoomEvent::List(rooms) => {
+                        let mut dir: Vec<RoomDirectoryDto> = rooms
+                            .into_iter()
+                            .map(|r| RoomDirectoryDto {
+                                name: r.name,
+                                user_count: r.user_count,
+                            })
+                            .collect();
+                        dir.sort_by_key(|a| std::cmp::Reverse(a.user_count));
+                        *self.room_directory.lock().unwrap() = dir;
+                    }
+                    RoomEvent::Joined { room, .. } => {
+                        let mut joined = self.joined_rooms.lock().unwrap();
+                        if !joined.contains(&room) {
+                            joined.push(room);
+                            joined.sort();
+                        }
+                    }
+                    RoomEvent::Left { room } => {
+                        self.joined_rooms.lock().unwrap().retain(|r| r != &room);
+                    }
+                    RoomEvent::Message {
+                        room,
+                        username,
+                        message,
+                    } => {
+                        let dir = if username == self.username {
+                            "out"
+                        } else {
+                            "in"
+                        };
+                        self.db
+                            .insert_chat_message("room", &room, &username, &message, dir);
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     // --- Public API methods for slskd-v0 & pawsoul UI ---
@@ -982,6 +1051,90 @@ impl SoulseekManager {
             ok = client.remove_upload(username, filename) || ok;
         }
         ok
+    }
+
+    // --- Opt-in chat (DMs + public rooms) ---
+
+    pub fn chat_enabled(&self) -> bool {
+        self.cfg.chat.enabled
+    }
+
+    pub fn chat_overview(&self) -> ChatOverviewDto {
+        ChatOverviewDto {
+            enabled: self.cfg.chat.enabled,
+            dm_channels: self.db.list_chat_channels("dm"),
+            joined_rooms: self.joined_rooms.lock().unwrap().clone(),
+            room_directory: self.room_directory.lock().unwrap().clone(),
+        }
+    }
+
+    pub fn chat_messages(&self, kind: &str, channel: &str, limit: usize) -> Vec<ChatMessageRow> {
+        self.db
+            .get_chat_messages(kind, channel, limit.clamp(1, 500))
+    }
+
+    pub fn send_dm(&self, username: &str, message: &str) -> Result<()> {
+        let client = self
+            .current_client()
+            .context("not connected to Soulseek server")?;
+        client
+            .send_private_message(username, message)
+            .map_err(|e| anyhow::anyhow!("failed to send private message: {e}"))?;
+        self.db
+            .insert_chat_message("dm", username, &self.username, message, "out");
+        Ok(())
+    }
+
+    pub fn refresh_room_list(&self) -> Result<()> {
+        let client = self
+            .current_client()
+            .context("not connected to Soulseek server")?;
+        client
+            .request_room_list()
+            .map_err(|e| anyhow::anyhow!("failed to request room list: {e}"))?;
+        Ok(())
+    }
+
+    pub fn join_room(&self, room: &str) -> Result<()> {
+        let client = self
+            .current_client()
+            .context("not connected to Soulseek server")?;
+        client
+            .join_room(room)
+            .map_err(|e| anyhow::anyhow!("failed to join room: {e}"))?;
+        let mut joined = self.joined_rooms.lock().unwrap();
+        if !joined.iter().any(|r| r == room) {
+            joined.push(room.to_string());
+            joined.sort();
+        }
+        Ok(())
+    }
+
+    pub fn leave_room(&self, room: &str) -> Result<()> {
+        let client = self
+            .current_client()
+            .context("not connected to Soulseek server")?;
+        client
+            .leave_room(room)
+            .map_err(|e| anyhow::anyhow!("failed to leave room: {e}"))?;
+        self.joined_rooms.lock().unwrap().retain(|r| r != room);
+        Ok(())
+    }
+
+    pub fn say_in_room(&self, room: &str, message: &str) -> Result<()> {
+        let client = self
+            .current_client()
+            .context("not connected to Soulseek server")?;
+        client
+            .say_in_room(room, message)
+            .map_err(|e| anyhow::anyhow!("failed to send room message: {e}"))?;
+        Ok(())
+    }
+
+    pub fn room_members(&self, room: &str) -> Vec<String> {
+        self.current_client()
+            .map(|c| c.room_members(room))
+            .unwrap_or_default()
     }
 }
 

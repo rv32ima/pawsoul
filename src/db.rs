@@ -15,6 +15,27 @@ pub struct EventRow {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessageRow {
+    pub id: i64,
+    pub kind: String,
+    pub channel: String,
+    pub sender: String,
+    pub body: String,
+    pub ts: String,
+    pub direction: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatChannelSummary {
+    pub kind: String,
+    pub channel: String,
+    pub last_ts: String,
+    pub last_body: String,
+}
+
 pub type ShareCacheUpsert = (String, i64, u64, Vec<(u32, u32)>);
 
 #[derive(Debug, Clone)]
@@ -56,6 +77,17 @@ impl Database {
                 message TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_events_id ON events(id DESC);
+
+            CREATE TABLE IF NOT EXISTS chat_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                sender TEXT NOT NULL,
+                body TEXT NOT NULL,
+                ts TEXT NOT NULL,
+                direction TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_chat_channel ON chat_messages(kind, channel, id DESC);
             ",
         )?;
         Ok(Self {
@@ -167,5 +199,90 @@ impl Database {
             return Vec::new();
         };
         rows.flatten().collect()
+    }
+
+    pub fn insert_chat_message(
+        &self,
+        kind: &str,
+        channel: &str,
+        sender: &str,
+        body: &str,
+        direction: &str,
+    ) {
+        let ts = Utc::now().to_rfc3339();
+        let Ok(conn) = self.conn.lock() else {
+            return;
+        };
+        let _ = conn.execute(
+            "INSERT INTO chat_messages (kind, channel, sender, body, ts, direction)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![kind, channel, sender, body, ts, direction],
+        );
+    }
+
+    pub fn list_chat_channels(&self, kind: &str) -> Vec<ChatChannelSummary> {
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT m.kind, m.channel, m.ts, m.body
+             FROM chat_messages m
+             INNER JOIN (
+                 SELECT channel, MAX(id) AS max_id
+                 FROM chat_messages
+                 WHERE kind = ?1
+                 GROUP BY channel
+             ) latest ON m.id = latest.max_id
+             ORDER BY m.id DESC",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![kind], |row| {
+            Ok(ChatChannelSummary {
+                kind: row.get(0)?,
+                channel: row.get(1)?,
+                last_ts: row.get(2)?,
+                last_body: row.get(3)?,
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.flatten().collect()
+    }
+
+    pub fn get_chat_messages(
+        &self,
+        kind: &str,
+        channel: &str,
+        limit: usize,
+    ) -> Vec<ChatMessageRow> {
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, kind, channel, sender, body, ts, direction
+             FROM chat_messages
+             WHERE kind = ?1 AND channel = ?2
+             ORDER BY id DESC
+             LIMIT ?3",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![kind, channel, limit as i64], |row| {
+            Ok(ChatMessageRow {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                channel: row.get(2)?,
+                sender: row.get(3)?,
+                body: row.get(4)?,
+                ts: row.get(5)?,
+                direction: row.get(6)?,
+            })
+        }) else {
+            return Vec::new();
+        };
+        let mut out: Vec<ChatMessageRow> = rows.flatten().collect();
+        out.reverse();
+        out
     }
 }
