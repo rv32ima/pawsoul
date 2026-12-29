@@ -226,6 +226,9 @@ function humanTransferState(state: string, queuePosition?: number): { label: str
   return { label: state.toLowerCase(), cls: "" };
 }
 
+const UI_HEADERS = { "X-Pawsoul-Ui": "1" };
+const UI_JSON_HEADERS = { "Content-Type": "application/json", "X-Pawsoul-Ui": "1" };
+
 export function App() {
   const [tab, setTab] = useState<Tab>("overview");
   const [data, setData] = useState<StatusPayload | null>(null);
@@ -344,7 +347,7 @@ export function App() {
   };
 
   const triggerAction = async (path: string, okMsg: string) => {
-    const res = await fetch(path, { method: "POST" });
+    const res = await fetch(path, { method: "POST", headers: UI_HEADERS });
     if (res.ok) {
       flash(okMsg);
       refreshStatus();
@@ -359,7 +362,7 @@ export function App() {
     if (!q) return;
     const res = await fetch("/api/pawsoul/searches", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: UI_JSON_HEADERS,
       body: JSON.stringify({ searchText: q, searchTimeout: 15000 }),
     });
     if (res.ok) {
@@ -377,6 +380,7 @@ export function App() {
   const deleteSearch = async (id: string) => {
     const res = await fetch(`/api/pawsoul/searches/${encodeURIComponent(id)}`, {
       method: "DELETE",
+      headers: UI_HEADERS,
     });
     if (res.ok) {
       if (selectedSearchId === id) setSelectedSearchId(null);
@@ -388,7 +392,7 @@ export function App() {
   const enqueueDownload = async (username: string, files: { filename: string; size: number }[]) => {
     const res = await fetch(`/api/pawsoul/downloads/${encodeURIComponent(username)}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: UI_JSON_HEADERS,
       body: JSON.stringify(files),
     });
     if (res.ok) {
@@ -402,7 +406,7 @@ export function App() {
   const cancelTransfer = async (kind: "downloads" | "uploads", username: string, id: string) => {
     const res = await fetch(
       `/api/pawsoul/${kind}/${encodeURIComponent(username)}/${encodeURIComponent(id)}?remove=true`,
-      { method: "DELETE" },
+      { method: "DELETE", headers: UI_HEADERS },
     );
     if (res.ok) {
       flash(`${kind === "downloads" ? "download" : "upload"} removed`);
@@ -561,7 +565,7 @@ export function App() {
                 {dls.length}↓ / {ups.length}↑
               </div>
               <div class="card-sub">
-                <a href="/metrics" target="_blank">
+                <a href="/metrics" target="_blank" rel="noopener noreferrer">
                   /metrics
                 </a>{" "}
                 · discord {data.discordConfigured ? "enabled" : "off"}
@@ -989,7 +993,7 @@ function ChatView({ flash }: { flash: (msg: string) => void }) {
         : { room: active.channel, message: body };
     const res = await fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: UI_JSON_HEADERS,
       body: JSON.stringify(payload),
     });
     if (res.ok) {
@@ -1004,7 +1008,7 @@ function ChatView({ flash }: { flash: (msg: string) => void }) {
   const joinRoom = async (room: string) => {
     const res = await fetch("/api/pawsoul/chat/rooms/join", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: UI_JSON_HEADERS,
       body: JSON.stringify({ room }),
     });
     if (res.ok) {
@@ -1020,7 +1024,7 @@ function ChatView({ flash }: { flash: (msg: string) => void }) {
   const leaveRoom = async (room: string) => {
     const res = await fetch("/api/pawsoul/chat/rooms/leave", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: UI_JSON_HEADERS,
       body: JSON.stringify({ room }),
     });
     if (res.ok) {
@@ -1031,7 +1035,7 @@ function ChatView({ flash }: { flash: (msg: string) => void }) {
   };
 
   const refreshRooms = async () => {
-    await fetch("/api/pawsoul/chat/rooms/refresh", { method: "POST" });
+    await fetch("/api/pawsoul/chat/rooms/refresh", { method: "POST", headers: UI_HEADERS });
     setShowBrowse((v) => !v);
     loadOverview();
   };

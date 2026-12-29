@@ -8,7 +8,7 @@ use serde::Serialize;
 use soulseek_rs::shares::{SharedFile, Shares, probe_audio};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, UNIX_EPOCH};
 use tokio::sync::mpsc;
@@ -76,6 +76,7 @@ pub struct ShareIndexer {
     metrics: Arc<Metrics>,
     state: Arc<RwLock<ShareState>>,
     sink: Arc<RwLock<Option<ShareSink>>>,
+    scan_in_progress: Arc<AtomicBool>,
 }
 
 impl ShareIndexer {
@@ -94,6 +95,7 @@ impl ShareIndexer {
                 watching: false,
             })),
             sink: Arc::new(RwLock::new(None)),
+            scan_in_progress: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -155,6 +157,22 @@ impl ShareIndexer {
     /// Perform a full walk of all configured share roots, using the SQLite
     /// `(mtime, size)` cache so unchanged audio files are never re-probed.
     pub fn full_scan(&self) -> Result<()> {
+        if self
+            .scan_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            debug!("skipping concurrent share scan (already in progress)");
+            return Ok(());
+        }
+        struct ResetGuard(Arc<AtomicBool>);
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = ResetGuard(self.scan_in_progress.clone());
+
         let roots = self.state.read().unwrap().roots.clone();
         let cache = self.db.load_share_cache().unwrap_or_default();
 
@@ -315,8 +333,7 @@ impl ShareIndexer {
             };
 
             match std::fs::symlink_metadata(path) {
-                Ok(meta) if meta.file_type().is_symlink() => continue,
-                Ok(meta) if meta.is_dir() => {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {
                     // A directory was created or moved in; walk it and upsert any new/changed files,
                     // and drop any previously indexed files under this dir that vanished.
                     let existing_under: Vec<PathBuf> = entries
@@ -353,7 +370,7 @@ impl ShareIndexer {
                         }
                     }
                 }
-                Ok(meta) if meta.is_file() => {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
                     if is_ignored_file(path) {
                         continue;
                     }

@@ -87,7 +87,7 @@ impl DiscordNotifier {
                     );
                 }
                 Err(e) => {
-                    warn!(key = %key_owned, error = %e, "discord webhook request failed");
+                    warn!(key = %key_owned, error = %e.without_url(), "discord webhook request failed");
                 }
                 _ => {}
             }
@@ -98,12 +98,28 @@ impl DiscordNotifier {
         let Some(url) = &self.webhook_url else {
             anyhow::bail!("discord_webhook_url is not configured");
         };
+        let now = Utc::now();
+        {
+            let mut map = self.last_sent.lock().unwrap();
+            if let Some(prev) = map.get("__test__")
+                && now < *prev + Duration::seconds(30)
+            {
+                anyhow::bail!("test webhook rate-limited (try again in 30s)");
+            }
+            map.insert("__test__".to_string(), now);
+        }
         let payload = self.build_payload(
             AlertSeverity::Info,
             "pawsoul webhook test",
             "discord alerts are wired up and working!",
         );
-        let resp = self.http.post(url).json(&payload).send().await?;
+        let resp = self
+            .http
+            .post(url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("discord webhook request failed: {}", e.without_url()))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -120,6 +136,7 @@ impl DiscordNotifier {
     ) -> serde_json::Value {
         serde_json::json!({
             "username": "pawsoul",
+            "allowed_mentions": { "parse": [] },
             "embeds": [
                 {
                     "title": format!("[{}] {}", self.hostname, title),

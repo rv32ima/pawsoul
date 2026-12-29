@@ -594,21 +594,22 @@ impl SoulseekManager {
             .downloads_queued
             .store(queued_dls, Ordering::Relaxed);
 
-        // 3. Sync upload metrics.
+        // 3. Sync upload metrics and prune finished keys from `upload_bytes_seen`.
         let uploads = client.uploads();
         let mut active_ups = 0u64;
         let mut queued_ups = 0u64;
         {
             let mut seen = self.upload_bytes_seen.lock().unwrap();
+            let mut live_keys = std::collections::HashSet::with_capacity(uploads.len());
             for u in &uploads {
                 match u.status {
                     UploadStatus::InProgress => active_ups += 1,
                     UploadStatus::Queued(_) => queued_ups += 1,
                     _ => {}
                 }
-                let entry = seen
-                    .entry((u.username.clone(), u.filename.clone()))
-                    .or_insert(0);
+                let key = (u.username.clone(), u.filename.clone());
+                live_keys.insert(key.clone());
+                let entry = seen.entry(key).or_insert(0);
                 if u.bytes_sent > *entry {
                     self.metrics
                         .upload_bytes_total
@@ -616,6 +617,7 @@ impl SoulseekManager {
                     *entry = u.bytes_sent;
                 }
             }
+            seen.retain(|k, _| live_keys.contains(k));
         }
         self.metrics
             .uploads_active
@@ -754,7 +756,17 @@ impl SoulseekManager {
             cached_responses: Vec::new(),
         };
         let dto = search_to_dto(&entry);
-        self.searches.lock().unwrap().insert(id, entry);
+        let mut searches = self.searches.lock().unwrap();
+        if searches.len() >= 100
+            && let Some(oldest_id) = searches
+                .values()
+                .filter(|s| s.is_complete)
+                .min_by_key(|s| s.started_at)
+                .map(|s| s.id.clone())
+        {
+            searches.remove(&oldest_id);
+        }
+        searches.insert(id, entry);
         Ok(dto)
     }
 
@@ -799,12 +811,29 @@ impl SoulseekManager {
     }
 
     pub fn enqueue_downloads(&self, username: &str, files: &[EnqueueFileReq]) -> Result<()> {
+        if files.len() > 500 {
+            bail!("too many files in single enqueue request (max 500)");
+        }
         let client = self
             .current_client()
             .context("not connected to Soulseek server")?;
         std::fs::create_dir_all(&self.cfg.directories.downloads)?;
 
         for req in files {
+            let basename = req
+                .filename
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(&req.filename);
+            if basename.is_empty()
+                || basename == "."
+                || basename == ".."
+                || basename.len() > 255
+                || basename.contains('\0')
+                || basename.chars().any(char::is_control)
+            {
+                bail!("unsafe download filename: {}", req.filename);
+            }
             let (remote_dir, leaf_dir) = split_remote_directory(&req.filename);
             let target_dir = safe_join_leaf(&self.cfg.directories.downloads, &leaf_dir);
             std::fs::create_dir_all(&target_dir)?;
@@ -822,6 +851,15 @@ impl SoulseekManager {
                 .map_err(|e| anyhow::anyhow!("failed to enqueue download: {e}"))?;
 
             let mut tracked = self.downloads.lock().unwrap();
+            if tracked.len() >= 1000 {
+                let stale_key = tracked
+                    .iter()
+                    .find(|(_, r)| r.counted_terminal || r.cancelled)
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = stale_key {
+                    tracked.remove(&k);
+                }
+            }
             tracked.insert(
                 (username.to_string(), req.filename.clone()),
                 TrackedDownload {
@@ -1227,8 +1265,10 @@ pub fn split_remote_directory(filename: &str) -> (String, String) {
 pub fn safe_join_leaf(base: &Path, leaf: &str) -> PathBuf {
     let cleaned: String = leaf
         .chars()
+        .take(200)
         .map(|c| match c {
             '/' | '\\' | '\0' => '_',
+            _ if c.is_control() => '_',
             _ => c,
         })
         .collect();

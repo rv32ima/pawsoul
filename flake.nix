@@ -41,7 +41,7 @@
         cargoVendorDir = craneLib.vendorCargoDeps {
           inherit src;
           outputHashes = {
-            "git+https://github.com/rv32ima/soulseek-rs?branch=pawsoul#1276d98afb97927e19c44e4780bf0900374d40dc" = "sha256-715ua9Nj8czWpanwSUL0iwRAwC5qM5nH6F6goE6dkts=";
+            "git+https://github.com/rv32ima/soulseek-rs?branch=pawsoul#0aa030c9f4148d237e30eb34d31148d06295014e" = "sha256-S+WzUuciMWvOKhOT1c7ZRuq9od2d06Gp0wf+tF2Q72A=";
           };
         };
 

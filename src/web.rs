@@ -12,9 +12,11 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Semaphore;
 use tower_http::trace::TraceLayer;
 
 const INDEX_HTML: &str = include_str!("../ui/dist/index.html");
+const MAX_WS_CONNECTIONS: usize = 32;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -24,6 +26,7 @@ pub struct AppState {
     pub metrics: Arc<Metrics>,
     pub notifier: DiscordNotifier,
     pub api_key: Option<String>,
+    pub ws_permits: Arc<Semaphore>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -127,8 +130,44 @@ fn check_api_key(state: &AppState, headers: &HeaderMap) -> Result<(), Response> 
     }
 }
 
-async fn index_html() -> Html<&'static str> {
-    Html(INDEX_HTML)
+async fn index_html() -> impl IntoResponse {
+    (
+        [
+            ("x-frame-options", "DENY"),
+            ("x-content-type-options", "nosniff"),
+            ("referrer-policy", "no-referrer"),
+            ("content-security-policy", "frame-ancestors 'none'"),
+        ],
+        Html(INDEX_HTML),
+    )
+}
+
+fn check_ui_csrf(headers: &HeaderMap) -> Result<(), Response> {
+    if headers.get("x-pawsoul-ui").and_then(|v| v.to_str().ok()) != Some("1") {
+        return Err((StatusCode::FORBIDDEN, "missing X-Pawsoul-Ui header").into_response());
+    }
+    if headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) == Some("cross-site") {
+        return Err((StatusCode::FORBIDDEN, "cross-site request rejected").into_response());
+    }
+    Ok(())
+}
+
+fn check_ws_origin(headers: &HeaderMap) -> Result<(), Response> {
+    let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) else {
+        return Ok(());
+    };
+    let Some(host) = headers.get("host").and_then(|v| v.to_str().ok()) else {
+        return Err((StatusCode::FORBIDDEN, "missing Host header").into_response());
+    };
+    let origin_host = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))
+        .unwrap_or("");
+    if origin_host.eq_ignore_ascii_case(host) {
+        Ok(())
+    } else {
+        Err((StatusCode::FORBIDDEN, "cross-origin websocket rejected").into_response())
+    }
 }
 
 async fn prometheus_metrics(State(st): State<AppState>) -> impl IntoResponse {
@@ -368,8 +407,12 @@ async fn pawsoul_search_shares(
 
 async fn pawsoul_start_search(
     State(st): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<StartSearchReq>,
 ) -> Response {
+    if let Err(r) = check_ui_csrf(&headers) {
+        return r;
+    }
     match st
         .slsk
         .start_search(req.id, req.search_text, req.search_timeout)
@@ -386,19 +429,30 @@ async fn pawsoul_search_responses(State(st): State<AppState>, Path(id): Path<Str
     }
 }
 
-async fn pawsoul_delete_search(State(st): State<AppState>, Path(id): Path<String>) -> StatusCode {
+async fn pawsoul_delete_search(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = check_ui_csrf(&headers) {
+        return r;
+    }
     if st.slsk.delete_search(&id) {
-        StatusCode::NO_CONTENT
+        StatusCode::NO_CONTENT.into_response()
     } else {
-        StatusCode::NOT_FOUND
+        StatusCode::NOT_FOUND.into_response()
     }
 }
 
 async fn pawsoul_enqueue_downloads(
     State(st): State<AppState>,
+    headers: HeaderMap,
     Path(username): Path<String>,
     Json(files): Json<Vec<EnqueueFileReq>>,
 ) -> Response {
+    if let Err(r) = check_ui_csrf(&headers) {
+        return r;
+    }
     match st.slsk.enqueue_downloads(&username, &files) {
         Ok(()) => StatusCode::CREATED.into_response(),
         Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
@@ -407,43 +461,60 @@ async fn pawsoul_enqueue_downloads(
 
 async fn pawsoul_cancel_download(
     State(st): State<AppState>,
+    headers: HeaderMap,
     Path((username, id)): Path<(String, String)>,
     Query(q): Query<CancelQuery>,
-) -> StatusCode {
+) -> Response {
+    if let Err(r) = check_ui_csrf(&headers) {
+        return r;
+    }
     if st.slsk.cancel_download(&username, &id, q.remove) {
-        StatusCode::NO_CONTENT
+        StatusCode::NO_CONTENT.into_response()
     } else {
-        StatusCode::NOT_FOUND
+        StatusCode::NOT_FOUND.into_response()
     }
 }
 
 async fn pawsoul_cancel_upload(
     State(st): State<AppState>,
+    headers: HeaderMap,
     Path((username, id)): Path<(String, String)>,
     Query(q): Query<CancelQuery>,
-) -> StatusCode {
+) -> Response {
+    if let Err(r) = check_ui_csrf(&headers) {
+        return r;
+    }
     let filename = id.strip_prefix(&format!("up:{username}:")).unwrap_or(&id);
     if st.slsk.cancel_upload(&username, filename, q.remove) {
-        StatusCode::NO_CONTENT
+        StatusCode::NO_CONTENT.into_response()
     } else {
-        StatusCode::NOT_FOUND
+        StatusCode::NOT_FOUND.into_response()
     }
 }
 
-async fn pawsoul_rescan(State(st): State<AppState>) -> StatusCode {
+async fn pawsoul_rescan(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_ui_csrf(&headers) {
+        return r;
+    }
     let shares = st.shares.clone();
     tokio::task::spawn_blocking(move || {
         let _ = shares.full_scan();
     });
-    StatusCode::ACCEPTED
+    StatusCode::ACCEPTED.into_response()
 }
 
-async fn pawsoul_reconnect(State(st): State<AppState>) -> StatusCode {
+async fn pawsoul_reconnect(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_ui_csrf(&headers) {
+        return r;
+    }
     st.slsk.trigger_reconnect();
-    StatusCode::ACCEPTED
+    StatusCode::ACCEPTED.into_response()
 }
 
-async fn pawsoul_test_webhook(State(st): State<AppState>) -> Response {
+async fn pawsoul_test_webhook(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_ui_csrf(&headers) {
+        return r;
+    }
     match st.notifier.send_test().await {
         Ok(()) => (StatusCode::OK, "ok").into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
@@ -493,7 +564,14 @@ struct SendDmReq {
     message: String,
 }
 
-async fn pawsoul_chat_send_dm(State(st): State<AppState>, Json(req): Json<SendDmReq>) -> Response {
+async fn pawsoul_chat_send_dm(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SendDmReq>,
+) -> Response {
+    if let Err(r) = check_ui_csrf(&headers) {
+        return r;
+    }
     if let Err(r) = require_chat_enabled(&st) {
         return r;
     }
@@ -503,7 +581,10 @@ async fn pawsoul_chat_send_dm(State(st): State<AppState>, Json(req): Json<SendDm
     }
 }
 
-async fn pawsoul_chat_refresh_rooms(State(st): State<AppState>) -> Response {
+async fn pawsoul_chat_refresh_rooms(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_ui_csrf(&headers) {
+        return r;
+    }
     if let Err(r) = require_chat_enabled(&st) {
         return r;
     }
@@ -518,7 +599,14 @@ struct RoomReq {
     room: String,
 }
 
-async fn pawsoul_chat_join_room(State(st): State<AppState>, Json(req): Json<RoomReq>) -> Response {
+async fn pawsoul_chat_join_room(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RoomReq>,
+) -> Response {
+    if let Err(r) = check_ui_csrf(&headers) {
+        return r;
+    }
     if let Err(r) = require_chat_enabled(&st) {
         return r;
     }
@@ -528,7 +616,14 @@ async fn pawsoul_chat_join_room(State(st): State<AppState>, Json(req): Json<Room
     }
 }
 
-async fn pawsoul_chat_leave_room(State(st): State<AppState>, Json(req): Json<RoomReq>) -> Response {
+async fn pawsoul_chat_leave_room(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RoomReq>,
+) -> Response {
+    if let Err(r) = check_ui_csrf(&headers) {
+        return r;
+    }
     if let Err(r) = require_chat_enabled(&st) {
         return r;
     }
@@ -546,8 +641,12 @@ struct SayRoomReq {
 
 async fn pawsoul_chat_say_room(
     State(st): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<SayRoomReq>,
 ) -> Response {
+    if let Err(r) = check_ui_csrf(&headers) {
+        return r;
+    }
     if let Err(r) = require_chat_enabled(&st) {
         return r;
     }
@@ -567,8 +666,25 @@ async fn pawsoul_chat_room_members(
     Json(st.slsk.room_members(&room)).into_response()
 }
 
-async fn ws_handler(ws: WebSocketUpgrade, State(st): State<AppState>) -> Response {
-    ws.on_upgrade(move |socket| ws_loop(socket, st))
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(st): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_ws_origin(&headers) {
+        return r;
+    }
+    let Ok(permit) = st.ws_permits.clone().try_acquire_owned() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("too many websocket clients (max {MAX_WS_CONNECTIONS})"),
+        )
+            .into_response();
+    };
+    ws.on_upgrade(move |socket| async move {
+        let _permit = permit;
+        ws_loop(socket, st).await;
+    })
 }
 
 async fn ws_loop(mut socket: WebSocket, st: AppState) {

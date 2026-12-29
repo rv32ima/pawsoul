@@ -1455,7 +1455,7 @@ dependencies = [
 [[package]]
 name = "soulseek-rs-lib"
 version = "22.0.0"
-source = "git+https://github.com/rv32ima/soulseek-rs?branch=pawsoul#1276d98afb97927e19c44e4780bf0900374d40dc"
+source = "git+https://github.com/rv32ima/soulseek-rs?branch=pawsoul#0aa030c9f4148d237e30eb34d31148d06295014e"
 dependencies = [
  "libc",
 ]

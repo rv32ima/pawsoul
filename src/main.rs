@@ -82,6 +82,7 @@ async fn main() -> Result<()> {
         metrics,
         notifier,
         api_key,
+        ws_permits: Arc::new(tokio::sync::Semaphore::new(32)),
     };
 
     let app = web::router(state);

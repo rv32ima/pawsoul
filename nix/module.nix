@@ -85,13 +85,50 @@ in
         Type = "simple";
         User = cfg.user;
         Group = cfg.group;
-        UMask = "0002";
+        UMask = "0007";
         LimitNOFILE = 65536;
         ExecStart = "${lib.getExe cfg.package} --config ${configFile}";
         Restart = "on-failure";
         RestartSec = 5;
         StateDirectory = lib.mkIf (cfg.dataDir == "/var/lib/pawsoul") "pawsoul";
         EnvironmentFile = lib.mkIf (cfg.environmentFile != null) cfg.environmentFile;
+
+        # Sandboxing for an internet-facing P2P daemon
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        PrivateTmp = true;
+        PrivateDevices = true;
+        NoNewPrivileges = true;
+        CapabilityBoundingSet = "";
+        AmbientCapabilities = "";
+        ProtectKernelTunables = true;
+        ProtectKernelModules = true;
+        ProtectKernelLogs = true;
+        ProtectControlGroups = true;
+        ProtectClock = true;
+        ProtectHostname = true;
+        LockPersonality = true;
+        MemoryDenyWriteExecute = true;
+        RestrictNamespaces = true;
+        RestrictRealtime = true;
+        RestrictSUIDSGID = true;
+        RestrictAddressFamilies = [
+          "AF_INET"
+          "AF_INET6"
+          "AF_UNIX"
+        ];
+        SystemCallArchitectures = "native";
+        SystemCallFilter = [
+          "@system-service"
+          "~@privileged"
+          "~@resources"
+        ];
+        ReadWritePaths = [
+          cfg.dataDir
+          (cfg.settings.directories.downloads or "/media/downloads/slskd/complete")
+          (cfg.settings.directories.incomplete or "/media/downloads/slskd/incomplete")
+        ];
+        ReadOnlyPaths = cfg.settings.shares.directories or [ ];
       };
     };
   };

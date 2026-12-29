@@ -210,6 +210,7 @@ impl Database {
         direction: &str,
     ) {
         let ts = Utc::now().to_rfc3339();
+        let body: String = body.chars().take(4096).collect();
         let Ok(conn) = self.conn.lock() else {
             return;
         };
@@ -217,6 +218,10 @@ impl Database {
             "INSERT INTO chat_messages (kind, channel, sender, body, ts, direction)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![kind, channel, sender, body, ts, direction],
+        );
+        let _ = conn.execute(
+            "DELETE FROM chat_messages WHERE id <= (SELECT COALESCE(MAX(id), 0) - 20000 FROM chat_messages)",
+            [],
         );
     }
 
@@ -233,7 +238,8 @@ impl Database {
                  WHERE kind = ?1
                  GROUP BY channel
              ) latest ON m.id = latest.max_id
-             ORDER BY m.id DESC",
+             ORDER BY m.id DESC
+             LIMIT 200",
         ) else {
             return Vec::new();
         };
