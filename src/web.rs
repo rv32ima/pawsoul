@@ -1,0 +1,445 @@
+use crate::db::Database;
+use crate::metrics::Metrics;
+use crate::notify::DiscordNotifier;
+use crate::shares::ShareIndexer;
+use crate::soulseek::{EnqueueFileReq, SoulseekManager};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use std::sync::Arc;
+use std::time::Duration;
+use tower_http::trace::TraceLayer;
+
+const INDEX_HTML: &str = include_str!("../ui/dist/index.html");
+
+#[derive(Clone)]
+pub struct AppState {
+    pub slsk: Arc<SoulseekManager>,
+    pub shares: Arc<ShareIndexer>,
+    pub db: Database,
+    pub metrics: Arc<Metrics>,
+    pub notifier: DiscordNotifier,
+    pub api_key: Option<String>,
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        // Embedded Preact UI
+        .route("/", get(index_html))
+        // Prometheus metrics
+        .route("/metrics", get(prometheus_metrics))
+        // slskd v0 compatible REST API
+        .route("/api/v0/application", get(v0_application))
+        .route("/api/v0/searches", get(v0_list_searches).post(v0_start_search))
+        .route("/api/v0/searches/{id}", get(v0_get_search).delete(v0_delete_search))
+        .route("/api/v0/searches/{id}/responses", get(v0_get_search_responses))
+        .route("/api/v0/transfers/downloads", get(v0_list_downloads))
+        .route("/api/v0/transfers/downloads/{username}", post(v0_enqueue_downloads))
+        .route(
+            "/api/v0/transfers/downloads/{username}/{id}",
+            delete(v0_cancel_download),
+        )
+        .route("/api/v0/transfers/uploads", get(v0_list_uploads))
+        .route(
+            "/api/v0/transfers/uploads/{username}/{id}",
+            delete(v0_cancel_upload),
+        )
+        .route("/api/v0/shares", get(v0_shares).put(v0_rescan_shares))
+        // pawsoul native UI API + live WebSocket
+        .route("/api/pawsoul/status", get(pawsoul_status))
+        .route("/api/pawsoul/shares/search", get(pawsoul_search_shares))
+        .route("/api/pawsoul/searches", post(pawsoul_start_search))
+        .route("/api/pawsoul/searches/{id}", delete(pawsoul_delete_search))
+        .route(
+            "/api/pawsoul/searches/{id}/responses",
+            get(pawsoul_search_responses),
+        )
+        .route(
+            "/api/pawsoul/downloads/{username}",
+            post(pawsoul_enqueue_downloads),
+        )
+        .route(
+            "/api/pawsoul/downloads/{username}/{id}",
+            delete(pawsoul_cancel_download),
+        )
+        .route(
+            "/api/pawsoul/uploads/{username}/{id}",
+            delete(pawsoul_cancel_upload),
+        )
+        .route("/api/pawsoul/rescan", post(pawsoul_rescan))
+        .route("/api/pawsoul/reconnect", post(pawsoul_reconnect))
+        .route("/api/pawsoul/test-webhook", post(pawsoul_test_webhook))
+        .route("/api/ws", get(ws_handler))
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+fn check_api_key(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+    let Some(expected) = &state.api_key else {
+        return Ok(());
+    };
+    let provided = headers
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| {
+            headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.strip_prefix("Bearer "))
+        });
+    if provided == Some(expected.as_str()) {
+        Ok(())
+    } else {
+        Err((StatusCode::UNAUTHORIZED, "invalid or missing X-API-Key").into_response())
+    }
+}
+
+async fn index_html() -> Html<&'static str> {
+    Html(INDEX_HTML)
+}
+
+async fn prometheus_metrics(State(st): State<AppState>) -> impl IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        st.metrics.render_prometheus(),
+    )
+}
+
+// --- slskd v0 handlers ---
+
+async fn v0_application(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_api_key(&st, &headers) {
+        return r;
+    }
+    Json(st.slsk.application_state()).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StartSearchReq {
+    #[serde(default)]
+    id: Option<String>,
+    search_text: String,
+    #[serde(default = "default_search_timeout_ms")]
+    search_timeout: u64,
+}
+
+fn default_search_timeout_ms() -> u64 {
+    15_000
+}
+
+async fn v0_start_search(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<StartSearchReq>,
+) -> Response {
+    if let Err(r) = check_api_key(&st, &headers) {
+        return r;
+    }
+    match st
+        .slsk
+        .start_search(req.id, req.search_text, req.search_timeout)
+    {
+        Ok(dto) => (StatusCode::OK, Json(dto)).into_response(),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
+    }
+}
+
+async fn v0_list_searches(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_api_key(&st, &headers) {
+        return r;
+    }
+    Json(st.slsk.list_searches()).into_response()
+}
+
+async fn v0_get_search(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = check_api_key(&st, &headers) {
+        return r;
+    }
+    match st.slsk.get_search(&id) {
+        Some(dto) => Json(dto).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn v0_get_search_responses(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = check_api_key(&st, &headers) {
+        return r;
+    }
+    match st.slsk.get_search_responses(&id) {
+        Some(resps) => Json(resps).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn v0_delete_search(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = check_api_key(&st, &headers) {
+        return r;
+    }
+    if st.slsk.delete_search(&id) {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
+}
+
+async fn v0_list_downloads(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_api_key(&st, &headers) {
+        return r;
+    }
+    Json(st.slsk.list_downloads()).into_response()
+}
+
+async fn v0_enqueue_downloads(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+    Json(files): Json<Vec<EnqueueFileReq>>,
+) -> Response {
+    if let Err(r) = check_api_key(&st, &headers) {
+        return r;
+    }
+    match st.slsk.enqueue_downloads(&username, &files) {
+        Ok(()) => StatusCode::CREATED.into_response(),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CancelQuery {
+    #[serde(default)]
+    remove: bool,
+}
+
+async fn v0_cancel_download(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path((username, id)): Path<(String, String)>,
+    Query(q): Query<CancelQuery>,
+) -> Response {
+    if let Err(r) = check_api_key(&st, &headers) {
+        return r;
+    }
+    if st.slsk.cancel_download(&username, &id, q.remove) {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
+}
+
+async fn v0_list_uploads(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_api_key(&st, &headers) {
+        return r;
+    }
+    Json(st.slsk.list_uploads()).into_response()
+}
+
+async fn v0_cancel_upload(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path((username, id)): Path<(String, String)>,
+    Query(q): Query<CancelQuery>,
+) -> Response {
+    if let Err(r) = check_api_key(&st, &headers) {
+        return r;
+    }
+    let filename = id
+        .strip_prefix(&format!("up:{username}:"))
+        .unwrap_or(&id);
+    if st.slsk.cancel_upload(&username, filename, q.remove) {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
+}
+
+async fn v0_shares(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_api_key(&st, &headers) {
+        return r;
+    }
+    Json(st.shares.summary()).into_response()
+}
+
+async fn v0_rescan_shares(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_api_key(&st, &headers) {
+        return r;
+    }
+    let shares = st.shares.clone();
+    tokio::task::spawn_blocking(move || {
+        let _ = shares.full_scan();
+    });
+    StatusCode::ACCEPTED.into_response()
+}
+
+// --- pawsoul UI handlers (served on Tailnet/localhost, no API key needed for browser UI) ---
+
+fn build_status_snapshot(st: &AppState) -> serde_json::Value {
+    serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "uptimeSecs": st.metrics.uptime_secs(),
+        "connection": st.slsk.connection_snapshot(),
+        "shares": st.shares.summary(),
+        "downloads": st.slsk.list_downloads(),
+        "uploads": st.slsk.list_uploads(),
+        "searches": st.slsk.list_searches(),
+        "events": st.db.recent_events(80),
+        "discordConfigured": st.notifier.is_configured(),
+    })
+}
+
+async fn pawsoul_status(State(st): State<AppState>) -> Json<serde_json::Value> {
+    Json(build_status_snapshot(&st))
+}
+
+#[derive(Deserialize)]
+struct ShareSearchQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default = "default_share_limit")]
+    limit: usize,
+}
+
+fn default_share_limit() -> usize {
+    100
+}
+
+async fn pawsoul_search_shares(
+    State(st): State<AppState>,
+    Query(params): Query<ShareSearchQuery>,
+) -> Json<Vec<serde_json::Value>> {
+    Json(st.shares.search_local(&params.q, params.limit.min(500)))
+}
+
+async fn pawsoul_start_search(
+    State(st): State<AppState>,
+    Json(req): Json<StartSearchReq>,
+) -> Response {
+    match st
+        .slsk
+        .start_search(req.id, req.search_text, req.search_timeout)
+    {
+        Ok(dto) => (StatusCode::OK, Json(dto)).into_response(),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
+    }
+}
+
+async fn pawsoul_search_responses(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match st.slsk.get_search_responses(&id) {
+        Some(resps) => Json(resps).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn pawsoul_delete_search(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> StatusCode {
+    if st.slsk.delete_search(&id) {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
+async fn pawsoul_enqueue_downloads(
+    State(st): State<AppState>,
+    Path(username): Path<String>,
+    Json(files): Json<Vec<EnqueueFileReq>>,
+) -> Response {
+    match st.slsk.enqueue_downloads(&username, &files) {
+        Ok(()) => StatusCode::CREATED.into_response(),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
+    }
+}
+
+async fn pawsoul_cancel_download(
+    State(st): State<AppState>,
+    Path((username, id)): Path<(String, String)>,
+    Query(q): Query<CancelQuery>,
+) -> StatusCode {
+    if st.slsk.cancel_download(&username, &id, q.remove) {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
+async fn pawsoul_cancel_upload(
+    State(st): State<AppState>,
+    Path((username, id)): Path<(String, String)>,
+    Query(q): Query<CancelQuery>,
+) -> StatusCode {
+    let filename = id.strip_prefix(&format!("up:{username}:")).unwrap_or(&id);
+    if st.slsk.cancel_upload(&username, filename, q.remove) {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
+async fn pawsoul_rescan(State(st): State<AppState>) -> StatusCode {
+    let shares = st.shares.clone();
+    tokio::task::spawn_blocking(move || {
+        let _ = shares.full_scan();
+    });
+    StatusCode::ACCEPTED
+}
+
+async fn pawsoul_reconnect(State(st): State<AppState>) -> StatusCode {
+    st.slsk.trigger_reconnect();
+    StatusCode::ACCEPTED
+}
+
+async fn pawsoul_test_webhook(State(st): State<AppState>) -> Response {
+    match st.notifier.send_test().await {
+        Ok(()) => (StatusCode::OK, "ok").into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+async fn ws_handler(ws: WebSocketUpgrade, State(st): State<AppState>) -> Response {
+    ws.on_upgrade(move |socket| ws_loop(socket, st))
+}
+
+async fn ws_loop(mut socket: WebSocket, st: AppState) {
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                let payload = build_status_snapshot(&st).to_string();
+                if socket.send(Message::Text(payload.into())).await.is_err() {
+                    break;
+                }
+            }
+            msg = socket.recv() => {
+                match msg {
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
